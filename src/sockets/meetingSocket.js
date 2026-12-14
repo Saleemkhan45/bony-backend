@@ -53,6 +53,7 @@ export const SOCKET_EVENTS = Object.freeze({
     LEAVE_ROOM: 'leave-room',
     CAPTIONS_UPDATED: 'captions-updated',
     QUALITY_TELEMETRY: 'quality-telemetry',
+    SEND_REACTION: 'send-reaction',
   }),
   SERVER: Object.freeze({
     ROOM_JOINED: 'room-joined',
@@ -93,6 +94,7 @@ export const SOCKET_EVENTS = Object.freeze({
     QUALITY_ALERT: 'quality-alert',
     DIAGNOSTICS_REQUESTED: 'diagnostics-requested',
     MEETING_ERROR: 'meeting-error',
+    REACTION: 'reaction',
   }),
 });
 
@@ -939,6 +941,47 @@ async function handleParticipantMediaUpdated(io, socket, payload) {
   }
 }
 
+const ALLOWED_REACTIONS = new Set(['\u{1F44D}', '\u{2764}\u{FE0F}', '\u{1F602}', '\u{1F62E}', '\u{1F44F}', '\u{1F389}']);
+const REACTION_COOLDOWN_MS = 400;
+const lastReactionAtBySocket = new Map();
+
+function handleSendReaction(io, socket, payload) {
+  const validation = validateHandPayload(payload, SOCKET_EVENTS.CLIENT.SEND_REACTION);
+
+  if (!validation.valid) {
+    emitMeetingError(socket, validation.code, validation.message);
+    return;
+  }
+
+  const emoji = typeof payload.emoji === 'string' ? payload.emoji : '';
+
+  if (!ALLOWED_REACTIONS.has(emoji)) {
+    emitMeetingError(socket, 'INVALID_REACTION', 'That reaction is not supported.');
+    return;
+  }
+
+  const { roomId, userId } = validation.data;
+
+  if (!assertSocketAuthorized(socket, roomId, userId, 'The socket is not authorized to react in this room.')) {
+    return;
+  }
+
+  const now = Date.now();
+
+  if (now - (lastReactionAtBySocket.get(socket.id) ?? 0) < REACTION_COOLDOWN_MS) {
+    return;
+  }
+
+  lastReactionAtBySocket.set(socket.id, now);
+  io.to(roomId).emit(SOCKET_EVENTS.SERVER.REACTION, {
+    roomId,
+    userId,
+    emoji,
+    id: `${socket.id}-${now}`,
+    sentAt: new Date(now).toISOString(),
+  });
+}
+
 async function handleRaiseHand(io, socket, payload, handRaised) {
   const validation = validateHandPayload(
     payload,
@@ -1709,6 +1752,10 @@ function registerMeetingSocketHandlers(io, socket) {
     void handleParticipantMediaUpdated(io, socket, payload);
   });
 
+  socket.on(SOCKET_EVENTS.CLIENT.SEND_REACTION, (payload) => {
+    handleSendReaction(io, socket, payload);
+  });
+
   socket.on(SOCKET_EVENTS.CLIENT.RAISE_HAND, (payload) => {
     void handleRaiseHand(io, socket, payload, true);
   });
@@ -1766,6 +1813,7 @@ function registerMeetingSocketHandlers(io, socket) {
   });
 
   socket.on('disconnect', (reason) => {
+    lastReactionAtBySocket.delete(socket.id);
     void handleDisconnect(io, socket, reason);
   });
 }

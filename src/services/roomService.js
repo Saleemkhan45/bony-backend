@@ -501,13 +501,16 @@ async function generateUniqueRoomCode(maxAttempts = 20) {
 }
 
 export async function createRoom({ title, hostClientUserId, hostUserName, hostEmail, hostAvatarUrl }) {
-  const hostUser = await upsertMeetingUser({
-    clientUserId: hostClientUserId,
-    displayName: hostUserName,
-    email: hostEmail,
-    avatarUrl: hostAvatarUrl,
-  });
-  const roomCode = await generateUniqueRoomCode();
+  // The host record and a free room code don't depend on each other: fetch both at once.
+  const [hostUser, roomCode] = await Promise.all([
+    upsertMeetingUser({
+      clientUserId: hostClientUserId,
+      displayName: hostUserName,
+      email: hostEmail,
+      avatarUrl: hostAvatarUrl,
+    }),
+    generateUniqueRoomCode(),
+  ]);
 
   let data;
 
@@ -525,7 +528,8 @@ export async function createRoom({ title, hostClientUserId, hostUserName, hostEm
     });
   }
 
-  await createMeetingEvent({
+  // History log entry: written in the background so the host isn't kept waiting for it.
+  void createMeetingEvent({
     roomId: data.id,
     actorUserId: hostUser.id,
     eventType: 'room_created',
@@ -547,8 +551,10 @@ export async function createRoom({ title, hostClientUserId, hostUserName, hostEm
 
 export async function getRoomDetails({ roomCode, clientUserId = null, requireActive = false } = {}) {
   const room = await fetchRoomByCode(roomCode, { requireActive });
-  const publicRoom = await buildPublicRoomWithStage(room);
-  const requesterContext = await buildRequesterContext(room, clientUserId);
+  const [publicRoom, requesterContext] = await Promise.all([
+    buildPublicRoomWithStage(room),
+    buildRequesterContext(room, clientUserId),
+  ]);
 
   return {
     room: publicRoom.room,
@@ -564,24 +570,28 @@ export async function getRoomDetails({ roomCode, clientUserId = null, requireAct
 
 export async function getRoomBootstrap({ roomCode, clientUserId = null }) {
   const room = await fetchRoomByCode(roomCode);
-  const activeParticipants = await listActiveParticipantRows(room.id);
-  const publicRoom = await buildPublicRoomWithStage(room);
-  const requesterContext = await buildRequesterContext(room, clientUserId);
-  const waitingParticipants = isModeratorRole(requesterContext.role)
-    ? await listParticipantRows(room.id, { admissionStatus: 'waiting' })
-    : [];
-  const meetingEvents =
-    requesterContext.admissionStatus === 'admitted' || isModeratorRole(requesterContext.role)
-      ? await listMeetingEventsByRoomId(room.id)
-      : [];
+  const [activeParticipants, publicRoom, requesterContext] = await Promise.all([
+    listActiveParticipantRows(room.id),
+    buildPublicRoomWithStage(room),
+    buildRequesterContext(room, clientUserId),
+  ]);
+  const isModerator = isModeratorRole(requesterContext.role);
+  const [waitingParticipants, meetingEvents] = await Promise.all([
+    isModerator ? listParticipantRows(room.id, { admissionStatus: 'waiting' }) : [],
+    requesterContext.admissionStatus === 'admitted' || isModerator ? listMeetingEventsByRoomId(room.id) : [],
+  ]);
+  const [participantSummary, waitingSummary] = await Promise.all([
+    buildParticipantSummary(room, activeParticipants),
+    buildParticipantSummary(room, waitingParticipants),
+  ]);
 
   return {
     room: publicRoom.room,
     hostUserId: publicRoom.hostUserId,
     presenterUserId: publicRoom.presenterUserId,
     spotlightUserId: publicRoom.spotlightUserId,
-    participants: await buildParticipantSummary(room, activeParticipants),
-    waitingParticipants: await buildParticipantSummary(room, waitingParticipants),
+    participants: participantSummary,
+    waitingParticipants: waitingSummary,
     meetingEvents,
     currentRole: requesterContext.role,
     admissionStatus: requesterContext.admissionStatus,
@@ -609,13 +619,15 @@ export async function joinRoomParticipant({
   avatarUrl,
   maxParticipants = env.maxParticipants,
 }) {
-  let room = await fetchRoomByCode(roomCode);
-  const meetingUser = await upsertMeetingUser({
-    clientUserId,
-    displayName: userName,
-    email,
-    avatarUrl,
-  });
+  let [room, meetingUser] = await Promise.all([
+    fetchRoomByCode(roomCode),
+    upsertMeetingUser({
+      clientUserId,
+      displayName: userName,
+      email,
+      avatarUrl,
+    }),
+  ]);
 
   if (room.is_active === false) {
     room = await updateRoomRecord(room.id, {
@@ -623,7 +635,7 @@ export async function joinRoomParticipant({
       ended_at: null,
     });
 
-    await createMeetingEvent({
+    void createMeetingEvent({
       roomId: room.id,
       actorUserId: meetingUser.id,
       eventType: 'room_reopened',
@@ -633,8 +645,10 @@ export async function joinRoomParticipant({
     }).catch(() => null);
   }
 
-  const activeParticipants = await listActiveParticipantRows(room.id);
-  const existingParticipant = await getParticipantRow(room.id, meetingUser.id);
+  const [activeParticipants, existingParticipant] = await Promise.all([
+    listActiveParticipantRows(room.id),
+    getParticipantRow(room.id, meetingUser.id),
+  ]);
   const isHost = room.host_user_id === meetingUser.id;
   const admissionStatus =
     existingParticipant?.admission_status === 'admitted'
@@ -758,13 +772,20 @@ export async function joinRoomParticipant({
     }
   }
 
-  const participants = await listActiveParticipantRows(room.id);
-  const waitingParticipants = await listParticipantRows(room.id, { admissionStatus: 'waiting' });
-  const publicRoom = await buildPublicRoomWithStage(await fetchRoomByCode(roomCode));
-  const [publicParticipant] = await buildParticipantSummary(room, [participantRecord]);
+  const [participants, waitingParticipants, refreshedRoom] = await Promise.all([
+    listActiveParticipantRows(room.id),
+    listParticipantRows(room.id, { admissionStatus: 'waiting' }),
+    fetchRoomByCode(roomCode),
+  ]);
+  const [publicRoom, [publicParticipant], participantSummary, waitingSummary] = await Promise.all([
+    buildPublicRoomWithStage(refreshedRoom),
+    buildParticipantSummary(room, [participantRecord]),
+    buildParticipantSummary(room, participants),
+    buildParticipantSummary(room, waitingParticipants),
+  ]);
 
   if (!existingParticipant) {
-    await createMeetingEvent({
+    void createMeetingEvent({
       roomId: room.id,
       actorUserId: meetingUser.id,
       eventType: admissionStatus === 'waiting' ? 'participant_waiting' : 'participant_joined',
@@ -780,12 +801,12 @@ export async function joinRoomParticipant({
     presenterUserId: publicRoom.presenterUserId,
     spotlightUserId: publicRoom.spotlightUserId,
     participant: publicParticipant ?? toPublicParticipant(participantRecord, room.host_user_id),
-    participants: await buildParticipantSummary(room, participants),
-    waitingParticipants: await buildParticipantSummary(room, waitingParticipants),
+    participants: participantSummary,
+    waitingParticipants: waitingSummary,
     role: buildRoleLabel(resolveParticipantRole(participantRecord, room)),
     currentRole: buildRoleLabel(resolveParticipantRole(participantRecord, room)),
     admissionStatus,
-    roomSettings: extractRoomSettings(await fetchRoomByCode(roomCode)),
+    roomSettings: extractRoomSettings(refreshedRoom),
   };
 }
 

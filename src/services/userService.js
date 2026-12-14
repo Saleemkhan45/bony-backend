@@ -80,6 +80,40 @@ function normalizeMeetingUserRecord(meetingUser, fallbackClientUserId = null) {
   };
 }
 
+// Users change rarely (only through upsertMeetingUser below), but rooms look them up on
+// almost every request. A short in-memory cache saves a database round trip per lookup.
+const USER_CACHE_TTL_MS = 5 * 60 * 1000;
+const USER_CACHE_MAX = 5000;
+const cachedUsersById = new Map();
+const userIdByClientUserId = new Map();
+
+function cacheUser(user) {
+  if (!user?.id) {
+    return user;
+  }
+  if (cachedUsersById.size >= USER_CACHE_MAX) {
+    cachedUsersById.clear();
+    userIdByClientUserId.clear();
+  }
+  cachedUsersById.set(user.id, { user, at: Date.now() });
+  if (user.client_user_id) {
+    userIdByClientUserId.set(user.client_user_id, user.id);
+  }
+  return user;
+}
+
+function readCachedUser(userId) {
+  const entry = userId ? cachedUsersById.get(userId) : null;
+  if (!entry) {
+    return null;
+  }
+  if (Date.now() - entry.at > USER_CACHE_TTL_MS) {
+    cachedUsersById.delete(userId);
+    return null;
+  }
+  return { ...entry.user };
+}
+
 function toUserPersistenceError(error, { code = 'USER_UPSERT_FAILED' } = {}) {
   if (error?.code === 'MONGO_NOT_CONNECTED') {
     return createHttpError(
@@ -158,6 +192,17 @@ export async function upsertMeetingUser({ clientUserId, displayName, email, avat
     nextUserRecord.avatar_url = normalizedAvatarUrl;
   }
 
+  // Nothing changed since we last saved this user: skip the write (one round trip saved per join).
+  const knownUser = readCachedUser(userIdByClientUserId.get(normalizedUserId));
+  if (
+    knownUser &&
+    knownUser.display_name === normalizedDisplayName &&
+    (!normalizedEmail || knownUser.email === normalizedEmail) &&
+    (!normalizedAvatarUrl || knownUser.avatar_url === normalizedAvatarUrl)
+  ) {
+    return knownUser;
+  }
+
   const writeUser = async (operationName = 'user.upsert') => {
     logMongoWriteStart({
       operationName,
@@ -204,7 +249,7 @@ export async function upsertMeetingUser({ clientUserId, displayName, email, avat
       clientUserId: normalizedUser?.client_user_id ?? normalizedUserId,
       mode: 'upsert',
     });
-    return normalizedUser;
+    return cacheUser(normalizedUser);
   } catch (error) {
     if (isMongoDuplicateKeyError(error)) {
       try {
@@ -219,7 +264,7 @@ export async function upsertMeetingUser({ clientUserId, displayName, email, avat
             clientUserId: retriedUser?.client_user_id ?? normalizedUserId,
             mode: 'upsert-retry-after-index-fix',
           });
-          return retriedUser;
+          return cacheUser(retriedUser);
         }
 
         const existingUser = normalizeMongoRecord(await User.findOne({
@@ -270,7 +315,7 @@ export async function upsertMeetingUser({ clientUserId, displayName, email, avat
             clientUserId: updatedUser?.client_user_id ?? normalizedUserId,
             mode: 'update-after-duplicate',
           });
-          return updatedUser;
+          return cacheUser(updatedUser);
         }
       } catch (retryError) {
         throw toUserPersistenceError(retryError);
@@ -288,6 +333,12 @@ export async function getMeetingUserByClientUserId(clientUserId) {
     throw createHttpError(400, 'userId is required.', 'INVALID_USER_ID');
   }
 
+  const cachedUser =
+    readCachedUser(userIdByClientUserId.get(normalizedUserId)) ?? readCachedUser(normalizedUserId);
+  if (cachedUser) {
+    return cachedUser;
+  }
+
   try {
     const data = normalizeMongoRecord(await User.findOne({
       $or: [
@@ -300,7 +351,7 @@ export async function getMeetingUserByClientUserId(clientUserId) {
       throw createHttpError(404, 'Meeting user was not found.', 'USER_NOT_FOUND');
     }
 
-    return normalizeMeetingUserRecord(data, normalizedUserId);
+    return cacheUser(normalizeMeetingUserRecord(data, normalizedUserId));
   } catch (error) {
     if (error?.code === 'USER_NOT_FOUND') {
       throw error;
@@ -319,6 +370,11 @@ export async function getMeetingUserById(userId) {
     throw createHttpError(400, 'userId is required.', 'INVALID_USER_ID');
   }
 
+  const cachedUser = readCachedUser(normalizedUserId);
+  if (cachedUser) {
+    return cachedUser;
+  }
+
   try {
     const data = normalizeMongoRecord(await User.findOne({
       id: normalizedUserId,
@@ -328,7 +384,7 @@ export async function getMeetingUserById(userId) {
       throw createHttpError(404, 'Meeting user was not found.', 'USER_NOT_FOUND');
     }
 
-    return normalizeMeetingUserRecord(data, normalizedUserId);
+    return cacheUser(normalizeMeetingUserRecord(data, normalizedUserId));
   } catch (error) {
     if (error?.code === 'USER_NOT_FOUND') {
       throw error;
